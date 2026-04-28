@@ -1,0 +1,67 @@
+# --- Environment & secrets (NEVER commit) ---
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+*.cer
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+credentials.json
+service-account*.json
+*-credentials.json
+*-key.json
+gcp-key.json
+
+# --- Python ---
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# --- Virtual env ---
+.venv/
+venv/
+env/
+.python-version
+
+# --- Tooling caches ---
+.ruff_cache/
+.mypy_cache/
+.pytest_cache/
+.tox/
+.cache/
+.coverage
+htmlcov/
+.ipynb_checkpoints/
+
+# --- ADK runtime (session.db contains user prompts & LLM outputs) ---
+.adk/
+
+# --- Playwright browsers (project-local install, ~520MB) ---
+.playwright-browsers/
+
+# --- Generated artifacts ---
+workspace/*
+!workspace/.gitkeep
+
+# --- OS ---
+.DS_Store
+Thumbs.db
+
+# --- IDE ---
+.vscode/
+.idea/
+.cursor/
+.cursorrules
+*.swp
+*.swo
+*~
