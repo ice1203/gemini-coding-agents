@@ -2,157 +2,99 @@
 
 Anthropic "Long-running agents" の設計パターンを ADK で再現:
   - planner / builder / evaluator は別エージェントとして context window を分離
-  - spec は session.state["spec"] に格納し、artifact として workspace/spec.md にも書き出す
-  - builder の生成物はファイルシステム (workspace/) に出力 (lossy compaction 対策)
+  - spec は session.state["spec"] に格納し、artifact として GCS の spec.md にも書き出す
+  - builder の生成物は GCS (GCS_BUCKET_NAME バケット) に出力 (lossy compaction 対策)
   - evaluator が rubric で判定し、合格時は exit_loop でループ脱出 (max 5 iter)
 
-Vertex AI 経由で Gemini 3 系モデルを呼び出すため、_Gemini3Global で
-location='global' を強制している (Gemini 3 系は global endpoint のみ提供)。
+Agent Runtime 上では Agent Identity の認証情報が ADC 経由で自動注入されるため、
+google.cloud.storage.Client() はそのまま Agent Identity として GCS にアクセスする。
 """
 
 import os
-from functools import cached_property
-from pathlib import Path
 
 from google.adk.agents import LlmAgent, LoopAgent, SequentialAgent
 from google.adk.models import Gemini
 from google.adk.tools.tool_context import ToolContext
-from google.genai import Client
-from google.genai import types as genai_types
+from google.cloud import storage as gcs
 
-MODEL_ID = "gemini-3.1-pro-preview"
-# agents/plan_build_eval/agent.py からプロジェクトルート/workspace を絶対パスで指す
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-WORKSPACE = PROJECT_ROOT / "workspace"
-RUBRIC_PATH = PROJECT_ROOT / "RUBRIC.md"
-# Playwright のブラウザはプロジェクト配下に置く (グローバルキャッシュを汚さない)
-os.environ.setdefault(
-    "PLAYWRIGHT_BROWSERS_PATH", str(PROJECT_ROOT / ".playwright-browsers")
-)
+MODEL_ID = "gemini-2.5-pro"
+GCS_BUCKET_NAME = os.getenv("GCS_BUCKET_NAME", "agent-identity-demo-20260504")
 
+RUBRIC_CONTENT = """# Permanent Rubric
 
-class _Gemini3Global(Gemini):
-    """Gemini 3 系を Vertex AI global endpoint で呼ぶ wrapper。
+このファイルはタスクをまたいで適用される永続的な評価基準。
+planner はここを読んで spec の rubric に矛盾しないように設計する。
+evaluator はタスク固有 rubric とこの永続 rubric の両方で判定する。
 
-    ADK の `Gemini` は `GOOGLE_CLOUD_LOCATION` 環境変数を見て location を決めるが、
-    Gemini 3 系モデルは location='global' のみで提供されている。
-    api_client を override して location を強制する。
+## 必達ルール (1つでも違反したら FAIL)
 
-    参考: https://github.com/google/adk-python/issues/3628
-    """
+1. **出力先制限**: 生成物は必ず `workspace/` 配下に置く。それ以外のパスは禁止。
+2. **外部依存禁止**: 単一HTMLファイルの場合、外部CDN・外部画像URL・外部API禁止。Python の場合、標準ライブラリのみ (pip install 不可)。
+3. **動作可能性**: HTML はブラウザでファイルを開くだけで動くこと。Python は `python <file>` で動くこと。
+4. **入出力境界の検証**: ユーザー入力やファイル読み書きで失敗するケースを握りつぶさない (try/except: pass のような握りつぶしは FAIL)。
 
-    @cached_property
-    def api_client(self) -> Client:
-        project = os.getenv("GOOGLE_CLOUD_PROJECT") or os.getenv("GCP_PROJECT_ID", "")
-        return Client(
-            vertexai=True,
-            project=project,
-            location="global",
-            http_options=genai_types.HttpOptions(
-                headers=self._tracking_headers(),
-                retry_options=self.retry_options,
-            ),
-        )
+## 推奨ルール (3つ以上違反したら FAIL)
 
+5. **可読性**: 1関数は30行以内・ネスト3段以内を目安。超える場合は分割を検討。
+6. **命名**: 変数・関数名から意図が読めること。`tmp`, `data`, `do_it` のような無意味な名前は避ける。
+7. **コメント方針**: コメントは WHY を書く。WHAT (何をしているか) は well-named identifiers で表現する。
+8. **重複**: 同じロジックを3回以上コピペしない (関数化する)。
+9. **マジックナンバー**: コード中の数値定数は意味が自明でなければ名前付き定数にする。
 
-def _model() -> _Gemini3Global:
-    """各エージェント用に同じ設定の model インスタンスを返す。"""
-    return _Gemini3Global(model=MODEL_ID)
+## 表現ルール
+
+- HTML: 単一ファイル内に `<style>` と `<script>` を含めて完結させる
+- Python: `if __name__ == "__main__":` ブロックを必ず置く
+- すべて: 最終行は改行で終わる
+"""
 
 
 def write_file(path: str, content: str) -> dict:
-    """workspace 配下のファイルに content を書き込む。
+    """GCS バケットにファイルを書き込む。
+
+    Agent Runtime 上では Agent Identity の認証情報が ADC 経由で自動注入される。
 
     Args:
-        path: workspace からの相対パス (例: "index.html")
+        path: GCS オブジェクトキー (例: "index.html")
         content: 書き込む文字列
     """
-    target = WORKSPACE / path
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(content, encoding="utf-8")
-    return {"status": "ok", "path": str(target), "bytes": len(content)}
+    client = gcs.Client()
+    bucket = client.bucket(GCS_BUCKET_NAME)
+    blob = bucket.blob(path)
+    blob.upload_from_string(content, content_type="text/plain; charset=utf-8")
+    return {"status": "ok", "path": f"gs://{GCS_BUCKET_NAME}/{path}", "bytes": len(content)}
 
 
 def read_file(path: str) -> dict:
-    """workspace 配下のファイルを読む。"""
-    target = WORKSPACE / path
-    if not target.exists():
-        return {"status": "not_found", "path": str(target)}
+    """GCS バケットからファイルを読む。"""
+    client = gcs.Client()
+    bucket = client.bucket(GCS_BUCKET_NAME)
+    blob = bucket.blob(path)
+    if not blob.exists():
+        return {"status": "not_found", "path": f"gs://{GCS_BUCKET_NAME}/{path}"}
     return {
         "status": "ok",
-        "path": str(target),
-        "content": target.read_text(encoding="utf-8"),
+        "path": f"gs://{GCS_BUCKET_NAME}/{path}",
+        "content": blob.download_as_text(encoding="utf-8"),
     }
 
 
 def list_workspace() -> dict:
-    """workspace 配下のファイル一覧を返す。"""
-    if not WORKSPACE.exists():
-        return {"files": []}
-    files = [str(p.relative_to(WORKSPACE)) for p in WORKSPACE.rglob("*") if p.is_file()]
-    return {"files": files}
+    """GCS バケット内のファイル一覧を返す。"""
+    client = gcs.Client()
+    blobs = client.list_blobs(GCS_BUCKET_NAME)
+    return {"files": [blob.name for blob in blobs]}
 
 
 def read_rubric() -> dict:
-    """永続 rubric (RUBRIC.md) を読む。タスクをまたいで適用されるコーディング標準。"""
-    if not RUBRIC_PATH.exists():
-        return {"status": "not_found", "path": str(RUBRIC_PATH)}
-    return {
-        "status": "ok",
-        "path": str(RUBRIC_PATH),
-        "content": RUBRIC_PATH.read_text(encoding="utf-8"),
-    }
+    """永続 rubric を返す。Agent Runtime ではローカルファイルにアクセスできないためインライン定数化している。"""
+    return {"status": "ok", "content": RUBRIC_CONTENT}
 
 
-async def verify_html(path: str) -> dict:
-    """workspace/path にある HTML を Playwright で開き、動作を検証する。
-
-    ADK は asyncio で動くので Async API を使う必要がある。
-
-    Args:
-        path: workspace からの相対パス (例: "index.html")
-
-    Returns:
-        title, console errors/warnings, page errors, body テキスト先頭500字。
-        スクショは workspace/_screenshot.png に保存される。
-    """
-    from playwright.async_api import async_playwright
-
-    target = WORKSPACE / path
-    if not target.exists():
-        return {"status": "not_found", "path": str(target)}
-
-    console_messages: list[dict] = []
-    page_errors: list[str] = []
-
-    async with async_playwright() as p:
-        browser = await p.chromium.launch()
-        page = await browser.new_page()
-        page.on(
-            "console",
-            lambda msg: console_messages.append({"type": msg.type, "text": msg.text}),
-        )
-        page.on("pageerror", lambda err: page_errors.append(str(err)))
-
-        await page.goto(target.as_uri())
-        await page.wait_for_load_state("networkidle")
-
-        title = await page.title()
-        body_text = await page.inner_text("body")
-        screenshot_path = WORKSPACE / "_screenshot.png"
-        await page.screenshot(path=str(screenshot_path), full_page=True)
-
-        await browser.close()
-
-    return {
-        "status": "ok",
-        "title": title,
-        "console_errors": [m for m in console_messages if m["type"] == "error"],
-        "console_warnings": [m for m in console_messages if m["type"] == "warning"],
-        "page_errors": page_errors,
-        "body_text_preview": body_text[:500],
-        "screenshot_path": str(screenshot_path),
-    }
+# verify_html は Agent Runtime では Playwright が動かないためコメントアウト
+# async def verify_html(path: str) -> dict:
+#     """workspace/path にある HTML を Playwright で開き、動作を検証する。"""
+#     ...
 
 
 def exit_loop(tool_context: ToolContext) -> dict:
@@ -163,7 +105,7 @@ def exit_loop(tool_context: ToolContext) -> dict:
 
 planner = LlmAgent(
     name="Planner",
-    model=_model(),
+    model=Gemini(model=MODEL_ID),
     description="ユーザー要求から実装 spec を作る read-only エージェント",
     instruction=(
         "あなたは planner です。ユーザー要求を分析し、ビルダーが迷わず実装できる spec を Markdown で出力してください。\n"
@@ -171,12 +113,12 @@ planner = LlmAgent(
         "# 手順\n"
         "1. read_rubric で永続 rubric を読み、コーディング標準を把握する\n"
         "2. 永続 rubric と矛盾しない spec を起こす\n"
-        "3. write_file で workspace/spec.md に保存する\n"
+        "3. write_file で spec.md に保存する\n"
         "\n"
         "# spec に必ず含めること\n"
         "- 1行サマリ\n"
         "- 機能要件 (箇条書き、曖昧さを排除)\n"
-        "- 出力形式 (どのファイルに何を書くか, 例: workspace/index.html)\n"
+        "- 出力形式 (どのファイルに何を書くか, 例: index.html)\n"
         "- タスク固有 rubric (このタスクに固有の評価項目を 3-5 個。永続 rubric は重複させない)\n"
         "\n"
         "# 注意\n"
@@ -190,10 +132,10 @@ planner = LlmAgent(
 
 builder = LlmAgent(
     name="Builder",
-    model=_model(),
+    model=Gemini(model=MODEL_ID),
     description="spec と永続 rubric に従ってコードを生成しファイルに書き出す",
     instruction=(
-        "あなたは builder です。spec と永続 rubric を踏まえ、必要なファイルを workspace/ 配下に書き出してください。\n"
+        "あなたは builder です。spec と永続 rubric を踏まえ、必要なファイルを書き出してください。\n"
         "\n"
         "# spec\n"
         "{spec}\n"
@@ -207,7 +149,7 @@ builder = LlmAgent(
         "3. write_file で必要なファイルを書き出す (HTML/CSS/JS/Python など spec 指示に従う)\n"
         "4. 最後に「何をどのパスに書いたか」を箇条書きでサマリする\n"
         "\n"
-        "永続 rubric の必達ルールは絶対に違反しないこと (例: 外部CDN禁止、workspace/外への書き出し禁止)。\n"
+        "永続 rubric の必達ルールは絶対に違反しないこと (例: 外部CDN禁止)。\n"
     ),
     tools=[read_rubric, write_file, read_file, list_workspace],
     output_key="builder_log",
@@ -216,7 +158,7 @@ builder = LlmAgent(
 
 evaluator = LlmAgent(
     name="Evaluator",
-    model=_model(),
+    model=Gemini(model=MODEL_ID),
     description="生成物が永続 rubric + タスク固有 rubric を満たすか評価。合格時は exit_loop。",
     instruction=(
         "あなたは厳格な evaluator です。**永続 rubric** と **タスク固有 rubric** の両方で生成物を判定します。\n"
@@ -231,23 +173,21 @@ evaluator = LlmAgent(
         "1. read_rubric で永続 rubric を読む\n"
         "2. list_workspace で生成ファイルを確認\n"
         "3. 主要ファイルを read_file で読む\n"
-        "4. **生成物に HTML が含まれる場合は verify_html で実機検証する** (console_errors / page_errors が 1件でもあれば FAIL)\n"
-        "5. 永続 rubric の必達ルール (1-4) を1項目ずつ判定。1つでも違反 → FAIL\n"
-        "6. 永続 rubric の推奨ルール (5-9) を1項目ずつ判定。3つ以上違反 → FAIL\n"
-        "7. spec のタスク固有 rubric を1項目ずつ判定。1つでも違反 → FAIL\n"
-        "8. 全カテゴリ PASS なら exit_loop を呼ぶ。1つでも FAIL があれば exit_loop は呼ばない。\n"
+        "4. 永続 rubric の必達ルール (1-4) を1項目ずつ判定。1つでも違反 → FAIL\n"
+        "5. 永続 rubric の推奨ルール (5-9) を1項目ずつ判定。3つ以上違反 → FAIL\n"
+        "6. spec のタスク固有 rubric を1項目ずつ判定。1つでも違反 → FAIL\n"
+        "7. 全カテゴリ PASS なら exit_loop を呼ぶ。1つでも FAIL があれば exit_loop は呼ばない。\n"
         "\n"
         "# 出力フォーマット\n"
-        "- 実機検証 (HTML の場合): title / console_errors / page_errors を要約\n"
         "- 永続 rubric (必達): 各項目 PASS/FAIL と簡潔な根拠\n"
         "- 永続 rubric (推奨): 各項目 PASS/FAIL と簡潔な根拠\n"
         "- タスク固有 rubric: 各項目 PASS/FAIL と簡潔な根拠\n"
         "- 総合判定: PASS or FAIL\n"
-        "- FAIL の場合: builder への修正指示を箇条書きで (console_errors の原文をそのまま含めると修正が早い)\n"
+        "- FAIL の場合: builder への修正指示を箇条書きで\n"
         "\n"
-        "甘い判定は禁止。spec で要求された機能が動かない・ファイルが存在しない・JS エラーが出る場合は必ず FAIL。"
+        "甘い判定は禁止。spec で要求された機能が動かない・ファイルが存在しない場合は必ず FAIL。"
     ),
-    tools=[read_rubric, read_file, list_workspace, verify_html, exit_loop],
+    tools=[read_rubric, read_file, list_workspace, exit_loop],
     output_key="evaluation",
 )
 

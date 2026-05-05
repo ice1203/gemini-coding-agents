@@ -4,6 +4,7 @@ version = "0.1.0"
 requires-python = ">=3.12"
 dependencies = [
     "google-adk>=1.31.1",
+    "google-cloud-storage>=3.10.1",
     "playwright>=1.58.0",
 ]
 
